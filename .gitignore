@@ -1,0 +1,7 @@
+/target
+
+# Local logs & summaries (never commit)
+*.jsonl
+*.log
+.env
+.env.*
