@@ -2,6 +2,7 @@
 
 mod http;
 mod summarize;
+mod updater;
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -37,8 +38,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IDI_APPLICATION, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+    GetWindowThreadProcessId, IDI_APPLICATION, IDYES, KillTimer, LoadIconW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_NULL, WM_POWERBROADCAST,
@@ -57,7 +59,8 @@ const IDM_HEADER: usize = 1000;
 const IDM_TOGGLE_PAUSE: usize = 1001;
 const IDM_SUMMARIZE: usize = 1002;
 const IDM_OPEN_LOGS: usize = 1003;
-const IDM_QUIT: usize = 1004;
+const IDM_CHECK_UPDATE: usize = 1004;
+const IDM_QUIT: usize = 1005;
 
 #[derive(Serialize)]
 #[serde(tag = "src", rename_all = "lowercase")]
@@ -276,6 +279,7 @@ fn show_tray_menu(hwnd: HWND, is_paused: bool) {
         let toggle = to_wide_null(if is_paused { "Resume Tracking" } else { "Pause Tracking" });
         let summarize = to_wide_null("Summarize Today");
         let open_logs = to_wide_null("Open Logs Folder");
+        let check_update = to_wide_null("Check for Updates");
         let quit = to_wide_null("Quit");
 
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HEADER, header.as_ptr());
@@ -283,6 +287,7 @@ fn show_tray_menu(hwnd: HWND, is_paused: bool) {
         AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, toggle.as_ptr());
         AppendMenuW(menu, MF_STRING, IDM_SUMMARIZE, summarize.as_ptr());
         AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGS, open_logs.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, check_update.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(menu, MF_STRING, IDM_QUIT, quit.as_ptr());
 
@@ -293,6 +298,80 @@ fn show_tray_menu(hwnd: HWND, is_paused: bool) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
+}
+
+fn show_message_box(hwnd: HWND, text: &str, title: &str, flags: u32) -> i32 {
+    let wtext = to_wide_null(text);
+    let wtitle = to_wide_null(title);
+    unsafe { MessageBoxW(hwnd, wtext.as_ptr(), wtitle.as_ptr(), flags) }
+}
+
+fn spawn_update_check(hwnd: HWND) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let hwnd = hwnd_raw as HWND;
+        match updater::check_latest_release() {
+            updater::UpdateStatus::UpToDate { latest } => {
+                show_message_box(
+                    hwnd,
+                    &format!(
+                        "TimeRust v{} is up to date (latest: v{}).",
+                        updater::CURRENT_VERSION,
+                        latest
+                    ),
+                    "TimeRust Update",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            updater::UpdateStatus::Available {
+                version,
+                html_url,
+                installer_url,
+            } => {
+                let prompt = if installer_url.is_some() {
+                    format!(
+                        "TimeRust v{} is available (current: v{}).\n\nDownload and run the installer now?",
+                        version,
+                        updater::CURRENT_VERSION
+                    )
+                } else {
+                    format!(
+                        "TimeRust v{} is available (current: v{}).\n\nOpen the GitHub release page?",
+                        version,
+                        updater::CURRENT_VERSION
+                    )
+                };
+                if show_message_box(hwnd, &prompt, "TimeRust Update", MB_YESNO | MB_ICONQUESTION)
+                    == IDYES
+                {
+                    if let Some(url) = installer_url {
+                        match updater::download_installer(&url, &version) {
+                            Ok(path) => {
+                                open_path(&path);
+                                unsafe {
+                                    PostMessageW(hwnd, WM_COMMAND, IDM_QUIT, 0);
+                                }
+                            }
+                            Err(err) => {
+                                show_message_box(
+                                    hwnd,
+                                    &format!("{err}\n\nOpening release page instead."),
+                                    "TimeRust Update",
+                                    MB_OK | MB_ICONERROR,
+                                );
+                                open_path(Path::new(&html_url));
+                            }
+                        }
+                    } else {
+                        open_path(Path::new(&html_url));
+                    }
+                }
+            }
+            updater::UpdateStatus::Error(err) => {
+                show_message_box(hwnd, &err, "TimeRust Update", MB_OK | MB_ICONERROR);
+            }
+        }
+    });
 }
 
 fn open_path(path: &Path) {
@@ -526,6 +605,9 @@ unsafe extern "system" fn wnd_proc(
                         open_path(&dir);
                     }
                 }
+                IDM_CHECK_UPDATE => {
+                    spawn_update_check(hwnd);
+                }
                 IDM_QUIT => {
                     unsafe {
                         PostQuitMessage(0);
@@ -604,6 +686,47 @@ unsafe extern "system" fn wnd_proc(
 fn handle_cli(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("timerust {}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+
+    if args.get(1).map(String::as_str) == Some("update") {
+        let check_only = args.iter().any(|a| a == "--check");
+        match updater::check_latest_release() {
+            updater::UpdateStatus::UpToDate { latest } => {
+                println!("Up to date: v{} (latest: v{})", updater::CURRENT_VERSION, latest);
+            }
+            updater::UpdateStatus::Available {
+                version,
+                html_url,
+                installer_url,
+            } => {
+                println!("Update available: v{} -> v{}", updater::CURRENT_VERSION, version);
+                if check_only {
+                    println!("Release: {html_url}");
+                    return true;
+                }
+                if let Some(url) = installer_url {
+                    println!("Downloading installer...");
+                    match updater::download_installer(&url, &version) {
+                        Ok(path) => {
+                            println!("Launching {}", path.display());
+                            open_path(&path);
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    println!("Opening {html_url}");
+                    open_path(Path::new(&html_url));
+                }
+            }
+            updater::UpdateStatus::Error(err) => {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
+            }
+        }
         return true;
     }
 

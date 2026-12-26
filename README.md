@@ -2,9 +2,10 @@
 
 Ultra-lightweight Windows activity & Chrome time logger written in Rust.
 
-## Features (v0.3.0)
-- **Win32 daemon (~1.5 MB RAM, ~0% CPU):** Event-driven `SetWinEventHook` + 5s `WM_TIMER` idle detection (`wrapping_sub`), `PROCESS_QUERY_LIMITED_INFORMATION` for elevated windows, UWP `ApplicationFrameHost.exe` child lookup, lock/unlock & sleep/resume handling.
-- **System tray (`Shell_NotifyIconW`):** Right-click menu for Pause/Resume, Summarize Today, Open Logs Folder, and Quit (with `TaskbarCreated` recovery).
+## Features (v0.3.1)
+- **Win32 daemon (~1.8 MB RAM, ~0% CPU):** Event-driven `SetWinEventHook` + 5s `WM_TIMER` idle detection (`wrapping_sub`), `PROCESS_QUERY_LIMITED_INFORMATION` for elevated windows, UWP `ApplicationFrameHost.exe` child lookup, lock/unlock & sleep/resume handling.
+- **System tray (`Shell_NotifyIconW`):** Right-click menu for Pause/Resume, Summarize Today, Open Logs Folder, Check for Updates, and Quit (with `TaskbarCreated` recovery).
+- **GitHub Release updater:** Checks `releases/latest` via built-in `curl.exe` (zero extra crates), downloads `TimeRust-Setup-v*.exe`, launches the installer, and exits cleanly. Also available via `timerust update --check`.
 - **Chrome MV3 bridge (`extension/`):** Token-authenticated `127.0.0.1:47621` HTTP bridge, strips query strings & fragments, skips incognito.
 - **Compact AI-context summarizer:** `timerust summarize --day today` or `--week` (optional `--out path.md`) with noise filtering & banking/password keyword redaction.
 - **Local-first storage:** `%LOCALAPPDATA%\timerust\YYYY-MM-DD.jsonl` + summaries under `%LOCALAPPDATA%\timerust\summaries\` (never committed to Git).
