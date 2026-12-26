@@ -2,16 +2,31 @@
 
 Ultra-lightweight Windows activity & Chrome time logger written in Rust.
 
-## Goals
-- Near-zero resource footprint (Win32 API hooks — no Electron, no Python web server, no heavy dashboard).
-- Tracks foreground app, window title, idle state, lock/unlock, and sleep/resume via Win32.
-- Optional tiny Chrome MV3 extension bridge over `127.0.0.1:47621` (token-authenticated, strips query strings & fragments, skips incognito).
-- Local-first JSONL storage (`%LOCALAPPDATA%\timerust\YYYY-MM-DD.jsonl`) plus compact daily/weekly Markdown summaries (coming in v0.3).
+## Features (v0.3.0)
+- **Win32 daemon (~1.5 MB RAM, ~0% CPU):** Event-driven `SetWinEventHook` + 5s `WM_TIMER` idle detection (`wrapping_sub`), `PROCESS_QUERY_LIMITED_INFORMATION` for elevated windows, UWP `ApplicationFrameHost.exe` child lookup, lock/unlock & sleep/resume handling.
+- **System tray (`Shell_NotifyIconW`):** Right-click menu for Pause/Resume, Summarize Today, Open Logs Folder, and Quit (with `TaskbarCreated` recovery).
+- **Chrome MV3 bridge (`extension/`):** Token-authenticated `127.0.0.1:47621` HTTP bridge, strips query strings & fragments, skips incognito.
+- **Compact AI-context summarizer:** `timerust summarize --day today` or `--week` (optional `--out path.md`) with noise filtering & banking/password keyword redaction.
+- **Local-first storage:** `%LOCALAPPDATA%\timerust\YYYY-MM-DD.jsonl` + summaries under `%LOCALAPPDATA%\timerust\summaries\` (never committed to Git).
 
-## Setup (Chrome Extension Bridge)
-1. Run `timerust.exe` once so it creates `%LOCALAPPDATA%\timerust\token.txt`.
-2. In Chrome, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
-3. Click the **TimeRust Bridge** icon, paste the token from `%LOCALAPPDATA%\timerust\token.txt`, and hit **Save & Check**.
+## Build & Install (Per-User, No Admin)
+```powershell
+cargo build --release
+.\install.ps1 -Launch
+```
+Installs to `%LOCALAPPDATA%\Programs\TimeRust\timerust.exe` and adds `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TimeRust` (pass `-NoStartup` to skip auto-start).
+
+## Chrome Extension Setup
+1. Launch `timerust.exe` once so it creates `%LOCALAPPDATA%\timerust\token.txt`.
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `extension/`.
+3. Click the **TimeRust Bridge** icon, paste the token from `%LOCALAPPDATA%\timerust\token.txt`, and click **Save & Check**.
+
+## Summarize CLI
+```powershell
+timerust summarize --day today
+timerust summarize --week
+timerust summarize --day 2026-12-26 --out C:\path\to\time-summary.md
+```
 
 ## License
 MIT — see [LICENSE](LICENSE).

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod http;
+mod summarize;
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -16,7 +17,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -28,14 +29,20 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostQuitMessage, RegisterClassW, SetTimer,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
-    WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IDI_APPLICATION, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 const TIMER_ID: usize = 1;
@@ -43,6 +50,14 @@ const TIMER_INTERVAL_MS: u32 = 5_000;
 const IDLE_THRESHOLD_MS: u32 = 180_000; // 3 minutes
 const NAMECHANGE_DEBOUNCE_MS: u32 = 500;
 const OBJID_WINDOW: i32 = 0;
+
+const WM_TRAYICON: u32 = WM_APP + 1;
+const TRAY_UID: u32 = 1;
+const IDM_HEADER: usize = 1000;
+const IDM_TOGGLE_PAUSE: usize = 1001;
+const IDM_SUMMARIZE: usize = 1002;
+const IDM_OPEN_LOGS: usize = 1003;
+const IDM_QUIT: usize = 1004;
 
 #[derive(Serialize)]
 #[serde(tag = "src", rename_all = "lowercase")]
@@ -72,10 +87,7 @@ pub struct JsonlLogger {
 
 impl JsonlLogger {
     fn new() -> std::io::Result<Self> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let dir = base.join("timerust");
+        let dir = default_log_dir();
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
@@ -117,26 +129,37 @@ impl JsonlLogger {
     }
 }
 
+pub fn default_log_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("timerust")
+}
+
 struct TrackerState {
     logger: Arc<Mutex<JsonlLogger>>,
+    log_dir: PathBuf,
     last_app: String,
     last_title: String,
-    last_hwnd: HWND,
     last_namechange_tick: u32,
     is_idle: bool,
     is_locked: bool,
+    is_paused: bool,
+    taskbar_created_msg: u32,
 }
 
 impl TrackerState {
-    fn new(logger: Arc<Mutex<JsonlLogger>>) -> Self {
+    fn new(logger: Arc<Mutex<JsonlLogger>>, log_dir: PathBuf, taskbar_created_msg: u32) -> Self {
         Self {
             logger,
+            log_dir,
             last_app: String::new(),
             last_title: String::new(),
-            last_hwnd: null_mut(),
             last_namechange_tick: 0,
             is_idle: false,
             is_locked: false,
+            is_paused: false,
+            taskbar_created_msg,
         }
     }
 
@@ -154,7 +177,7 @@ impl TrackerState {
     }
 
     fn record_foreground(&mut self, hwnd: HWND, force: bool) {
-        if hwnd.is_null() || self.is_locked {
+        if hwnd.is_null() || self.is_locked || self.is_paused {
             return;
         }
         let app = get_process_name(hwnd).unwrap_or_default();
@@ -178,11 +201,10 @@ impl TrackerState {
         }
         self.last_app = app;
         self.last_title = title;
-        self.last_hwnd = hwnd;
     }
 
     fn check_idle(&mut self) {
-        if self.is_locked {
+        if self.is_locked || self.is_paused {
             return;
         }
         let idle_ms = get_idle_ms();
@@ -215,6 +237,70 @@ pub fn now_ts_and_date() -> (String, String) {
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        let tip = format!("TimeRust v{}", env!("CARGO_PKG_VERSION"));
+        let wide: Vec<u16> = tip.encode_utf16().collect();
+        let copy_len = wide.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&wide[..copy_len]);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn show_tray_menu(hwnd: HWND, is_paused: bool) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let header = to_wide_null(&format!("TimeRust v{}", env!("CARGO_PKG_VERSION")));
+        let toggle = to_wide_null(if is_paused { "Resume Tracking" } else { "Pause Tracking" });
+        let summarize = to_wide_null("Summarize Today");
+        let open_logs = to_wide_null("Open Logs Folder");
+        let quit = to_wide_null("Quit");
+
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HEADER, header.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+        AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, toggle.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_SUMMARIZE, summarize.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGS, open_logs.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+        AppendMenuW(menu, MF_STRING, IDM_QUIT, quit.as_ptr());
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null_mut());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+}
+
+fn open_path(path: &Path) {
+    let wide = to_wide_null(&path.to_string_lossy());
+    let op = to_wide_null("open");
+    unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), wide.as_ptr(), null_mut(), null_mut(), SW_SHOWNORMAL);
+    }
 }
 
 fn get_idle_ms() -> u32 {
@@ -377,7 +463,78 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|o| o.as_ref().map(|s| s.taskbar_created_msg))
+            .unwrap_or(0)
+    });
+    if taskbar_created != 0 && msg == taskbar_created {
+        add_tray_icon(hwnd);
+        return 0;
+    }
+
     match msg {
+        WM_TRAYICON if lparam as u32 == WM_RBUTTONUP => {
+            let paused = STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|o| o.as_ref().map(|s| s.is_paused))
+                    .unwrap_or(false)
+            });
+            show_tray_menu(hwnd, paused);
+            0
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                IDM_TOGGLE_PAUSE => {
+                    STATE.with(|cell| {
+                        if let Ok(mut opt) = cell.try_borrow_mut() {
+                            if let Some(state) = opt.as_mut() {
+                                state.is_paused = !state.is_paused;
+                                if state.is_paused {
+                                    state.log_state("pause");
+                                } else {
+                                    state.log_state("resume");
+                                    let fg = unsafe { GetForegroundWindow() };
+                                    state.record_foreground(fg, true);
+                                }
+                            }
+                        }
+                    });
+                }
+                IDM_SUMMARIZE => {
+                    let log_dir = STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|o| o.as_ref().map(|s| s.log_dir.clone()))
+                    });
+                    if let Some(dir) = log_dir {
+                        let (_, today) = now_ts_and_date();
+                        if let Ok((_, out_path)) = summarize::summarize_day(&dir, &today) {
+                            open_path(&out_path);
+                        }
+                    }
+                }
+                IDM_OPEN_LOGS => {
+                    let log_dir = STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|o| o.as_ref().map(|s| s.log_dir.clone()))
+                    });
+                    if let Some(dir) = log_dir {
+                        open_path(&dir);
+                    }
+                }
+                IDM_QUIT => {
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER_ID => {
             STATE.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -444,10 +601,66 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+fn handle_cli(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("timerust {}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+
+    if args.get(1).map(String::as_str) == Some("summarize") {
+        let log_dir = default_log_dir();
+        let out_override = args
+            .windows(2)
+            .find(|w| w[0] == "--out")
+            .map(|w| PathBuf::from(&w[1]));
+
+        let is_week = args.iter().any(|a| a == "--week");
+        let result = if is_week {
+            let today = OffsetDateTime::now_local()
+                .unwrap_or_else(|_| OffsetDateTime::now_utc())
+                .date();
+            summarize::summarize_week(&log_dir, today)
+        } else {
+            let day_arg = args
+                .windows(2)
+                .find(|w| w[0] == "--day")
+                .map(|w| w[1].as_str())
+                .unwrap_or("today");
+            let date_str = if day_arg == "today" {
+                now_ts_and_date().1
+            } else {
+                day_arg.to_owned()
+            };
+            summarize::summarize_day(&log_dir, &date_str)
+        };
+
+        match result {
+            Ok((md, path)) => {
+                if let Some(custom_out) = out_override {
+                    if let Some(parent) = custom_out.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(&custom_out, &md);
+                    eprintln!("Wrote summary to {}", custom_out.display());
+                } else {
+                    eprintln!("Wrote summary to {}", path.display());
+                }
+                print!("{md}");
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return true;
+    }
+
+    false
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if handle_cli(&args) {
         return;
     }
 
@@ -468,14 +681,18 @@ fn main() {
                 return;
             }
         };
+        let log_dir = raw_logger.dir().to_path_buf();
 
-        let token = http::load_or_create_token(raw_logger.dir()).ok();
+        let token = http::load_or_create_token(&log_dir).ok();
         let shared_logger = Arc::new(Mutex::new(raw_logger));
         if let Some(tok) = token {
             http::spawn_bridge(Arc::clone(&shared_logger), tok);
         }
 
-        let mut tracker = TrackerState::new(Arc::clone(&shared_logger));
+        let taskbar_msg_name = to_wide_null("TaskbarCreated");
+        let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+
+        let mut tracker = TrackerState::new(Arc::clone(&shared_logger), log_dir, taskbar_created_msg);
         tracker.log_state("start");
         let fg = GetForegroundWindow();
         tracker.record_foreground(fg, true);
@@ -503,12 +720,13 @@ fn main() {
             0,
             0,
             0,
-            HWND_MESSAGE,
+            null_mut(),
             null_mut(),
             hinstance,
             null_mut(),
         );
 
+        add_tray_icon(hwnd);
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
 
@@ -545,6 +763,7 @@ fn main() {
         }
         KillTimer(hwnd, TIMER_ID);
         let _ = WTSUnRegisterSessionNotification(hwnd);
+        remove_tray_icon(hwnd);
 
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
