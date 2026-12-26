@@ -29,6 +29,7 @@ const REDACT_KEYWORDS: &[&str] = &[
 const MIN_SPAN_SECS: i64 = 2;
 const MAX_SINGLE_SPAN_SECS: i64 = 4 * 3600;
 const BLOCK_GAP_SECS: i64 = 10 * 60;
+const DEEP_WORK_SECS: i64 = 20 * 60;
 
 #[derive(Deserialize)]
 #[serde(tag = "src", rename_all = "lowercase")]
@@ -39,6 +40,8 @@ enum RawEvent {
         #[serde(default)]
         #[allow(dead_code)]
         title: String,
+        #[serde(default)]
+        fullscreen: Option<bool>,
     },
     Chrome {
         ts: String,
@@ -49,6 +52,19 @@ enum RawEvent {
         #[serde(default)]
         #[allow(dead_code)]
         title: String,
+        #[serde(default)]
+        audible: Option<bool>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        muted: Option<bool>,
+        #[serde(default)]
+        tabs: Option<u32>,
+    },
+    Cadence {
+        #[allow(dead_code)]
+        ts: String,
+        ratio: f32,
+        ticks: u32,
     },
     State {
         ts: String,
@@ -62,8 +78,8 @@ struct ParsedEvent {
 }
 
 enum EventKind {
-    Win(String),
-    Chrome(String),
+    Win { app: String, fullscreen: bool },
+    Chrome { domain: String, audible: bool, tabs: Option<u32> },
     Pause,
     Resume,
 }
@@ -108,6 +124,8 @@ fn build_summary_for_dates(
     label: &str,
 ) -> std::io::Result<String> {
     let mut events: Vec<ParsedEvent> = Vec::new();
+    let mut cadence_weighted_sum: f64 = 0.0;
+    let mut cadence_ticks_total: u64 = 0;
 
     for date in dates {
         let path = log_dir.join(format!("{date}.jsonl"));
@@ -123,8 +141,26 @@ fn build_summary_for_dates(
                 continue;
             };
             let (ts_str, kind) = match raw {
-                RawEvent::Win { ts, app, .. } => (ts, EventKind::Win(app)),
-                RawEvent::Chrome { ts, domain, .. } => (ts, EventKind::Chrome(domain)),
+                RawEvent::Win { app, ts, fullscreen, .. } => (
+                    ts,
+                    EventKind::Win {
+                        app,
+                        fullscreen: fullscreen.unwrap_or(false),
+                    },
+                ),
+                RawEvent::Chrome { domain, ts, audible, tabs, .. } => (
+                    ts,
+                    EventKind::Chrome {
+                        domain,
+                        audible: audible.unwrap_or(false),
+                        tabs,
+                    },
+                ),
+                RawEvent::Cadence { ratio, ticks, .. } => {
+                    cadence_weighted_sum += (ratio as f64) * (ticks as f64);
+                    cadence_ticks_total += ticks as u64;
+                    continue;
+                }
                 RawEvent::State { ts, event } => match event.as_str() {
                     "idle_start" | "lock" | "suspend" | "stop" | "pause" => (ts, EventKind::Pause),
                     "idle_end" | "unlock" | "resume" | "start" => (ts, EventKind::Resume),
@@ -145,11 +181,37 @@ fn build_summary_for_dates(
     let mut active_blocks: Vec<(OffsetDateTime, OffsetDateTime)> = Vec::new();
     let mut total_active: i64 = 0;
     let mut total_idle: i64 = 0;
+    let mut fullscreen_secs: i64 = 0;
+    let mut chrome_audible_secs: i64 = 0;
+    let mut max_tabs: u32 = 0;
+
+    let mut switches: u64 = 0;
+    let mut streak_app: Option<String> = None;
+    let mut streak_secs: i64 = 0;
+    let mut longest_streak: (String, i64) = (String::new(), 0);
+    let mut deep_work_blocks: u32 = 0;
+
+    let mut first_active: Option<OffsetDateTime> = None;
+    let mut last_active: Option<OffsetDateTime> = None;
 
     let mut current_app: Option<String> = None;
+    let mut current_fullscreen = false;
     let mut current_domain: Option<String> = None;
+    let mut current_audible = false;
     let mut paused = false;
     let mut prev_ts: Option<OffsetDateTime> = None;
+
+    let mut finalize_streak = |app_opt: &mut Option<String>, secs: &mut i64| {
+        if let Some(a) = app_opt.take() {
+            if *secs >= DEEP_WORK_SECS {
+                deep_work_blocks += 1;
+            }
+            if *secs > longest_streak.1 {
+                longest_streak = (a, *secs);
+            }
+        }
+        *secs = 0;
+    };
 
     for ev in events {
         if let Some(last_ts) = prev_ts {
@@ -157,12 +219,34 @@ fn build_summary_for_dates(
             if delta > 0 && delta <= MAX_SINGLE_SPAN_SECS {
                 if paused {
                     total_idle += delta;
+                    finalize_streak(&mut streak_app, &mut streak_secs);
                 } else if let Some(ref app) = current_app {
                     if !is_noise_app(app) && delta >= MIN_SPAN_SECS {
                         total_active += delta;
                         *app_secs.entry(app.clone()).or_insert(0) += delta;
+                        if current_fullscreen {
+                            fullscreen_secs += delta;
+                        }
+                        if first_active.is_none() {
+                            first_active = Some(last_ts);
+                        }
+                        last_active = Some(ev.ts);
+
+                        if streak_app.as_deref() == Some(app.as_str()) {
+                            streak_secs += delta;
+                        } else {
+                            if streak_app.is_some() {
+                                switches += 1;
+                            }
+                            finalize_streak(&mut streak_app, &mut streak_secs);
+                            streak_app = Some(app.clone());
+                            streak_secs = delta;
+                        }
 
                         if app.eq_ignore_ascii_case("chrome.exe") {
+                            if current_audible {
+                                chrome_audible_secs += delta;
+                            }
                             if let Some(ref dom) = current_domain {
                                 let label_dom = if is_redacted(dom) { "[redacted]" } else { dom.as_str() };
                                 *domain_secs.entry(label_dom.to_owned()).or_insert(0) += delta;
@@ -181,12 +265,19 @@ fn build_summary_for_dates(
         }
 
         match ev.kind {
-            EventKind::Win(app) => {
+            EventKind::Win { app, fullscreen } => {
                 paused = false;
                 current_app = Some(app);
+                current_fullscreen = fullscreen;
             }
-            EventKind::Chrome(domain) => {
+            EventKind::Chrome { domain, audible, tabs } => {
                 current_domain = Some(domain);
+                current_audible = audible;
+                if let Some(t) = tabs {
+                    if t > max_tabs {
+                        max_tabs = t;
+                    }
+                }
             }
             EventKind::Pause => {
                 paused = true;
@@ -197,6 +288,7 @@ fn build_summary_for_dates(
         }
         prev_ts = Some(ev.ts);
     }
+    finalize_streak(&mut streak_app, &mut streak_secs);
 
     let mut apps: Vec<(String, i64)> = app_secs.into_iter().collect();
     apps.sort_by(|a, b| b.1.cmp(&a.1));
@@ -211,6 +303,50 @@ fn build_summary_for_dates(
         fmt_dur(total_active),
         fmt_dur(total_idle)
     ));
+
+    if let (Some(fa), Some(la)) = (first_active, last_active) {
+        out.push_str(&format!(
+            "- **Window:** {:02}:{:02}–{:02}:{:02}\n",
+            fa.hour(),
+            fa.minute(),
+            la.hour(),
+            la.minute()
+        ));
+    }
+
+    if total_active > 0 {
+        let switches_per_hr = switches as f64 / (total_active as f64 / 3600.0).max(0.05);
+        out.push_str(&format!(
+            "- **Focus:** {:.0} switches/hr | {} deep blocks (>=20m)",
+            switches_per_hr, deep_work_blocks
+        ));
+        if longest_streak.1 > 0 {
+            out.push_str(&format!(
+                " | longest streak `{}` ({})",
+                longest_streak.0,
+                fmt_dur(longest_streak.1)
+            ));
+        }
+        out.push('\n');
+    }
+
+    let mut extras: Vec<String> = Vec::new();
+    if cadence_ticks_total > 0 {
+        let avg_pct = (cadence_weighted_sum / cadence_ticks_total as f64) * 100.0;
+        extras.push(format!("**Input cadence:** {avg_pct:.0}% active"));
+    }
+    if fullscreen_secs > 0 {
+        extras.push(format!("**Fullscreen:** {}", fmt_dur(fullscreen_secs)));
+    }
+    if chrome_audible_secs > 0 {
+        extras.push(format!("**Chrome audio:** {}", fmt_dur(chrome_audible_secs)));
+    }
+    if max_tabs > 0 {
+        extras.push(format!("**Max tabs:** {max_tabs}"));
+    }
+    if !extras.is_empty() {
+        out.push_str(&format!("- {}\n", extras.join(" | ")));
+    }
 
     if !active_blocks.is_empty() {
         let blocks: Vec<String> = active_blocks

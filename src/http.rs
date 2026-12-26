@@ -22,6 +22,12 @@ struct ChromeEventPayload {
     url: String,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    audible: Option<bool>,
+    #[serde(default)]
+    muted: Option<bool>,
+    #[serde(default)]
+    tabs: Option<u32>,
 }
 
 pub fn load_or_create_token(log_dir: &Path) -> std::io::Result<String> {
@@ -126,9 +132,16 @@ fn handle_connection(
             return;
         };
 
+        let dedupe_key = format!(
+            "{}|{}|{}|{}",
+            clean_url,
+            event.audible.unwrap_or(false),
+            event.muted.unwrap_or(false),
+            event.tabs.unwrap_or(0)
+        );
         let mut prev = last_chrome.lock().unwrap_or_else(|e| e.into_inner());
-        if prev.0 != clean_url || prev.1 != event.title {
-            prev.0 = clean_url.clone();
+        if prev.0 != dedupe_key || prev.1 != event.title {
+            prev.0 = dedupe_key;
             prev.1 = event.title.clone();
             drop(prev);
 
@@ -140,6 +153,9 @@ fn handle_connection(
                         domain: &domain,
                         url: &clean_url,
                         title: &event.title,
+                        audible: event.audible.filter(|&b| b),
+                        muted: event.muted.filter(|&b| b),
+                        tabs: event.tabs,
                     },
                     &date,
                 );

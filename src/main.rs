@@ -18,7 +18,10 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -37,14 +40,15 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IDI_APPLICATION, IDYES, KillTimer, LoadIconW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IDI_APPLICATION, IDYES, KillTimer, LoadIconW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 
 const TIMER_ID: usize = 1;
@@ -62,6 +66,8 @@ const IDM_OPEN_LOGS: usize = 1003;
 const IDM_CHECK_UPDATE: usize = 1004;
 const IDM_QUIT: usize = 1005;
 
+const CADENCE_FLUSH_TICKS: u32 = 12; // 12 * 5s = 60s
+
 #[derive(Serialize)]
 #[serde(tag = "src", rename_all = "lowercase")]
 pub enum LogEntry<'a> {
@@ -69,12 +75,25 @@ pub enum LogEntry<'a> {
         ts: &'a str,
         app: &'a str,
         title: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fullscreen: Option<bool>,
     },
     Chrome {
         ts: &'a str,
         domain: &'a str,
         url: &'a str,
         title: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audible: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tabs: Option<u32>,
+    },
+    Cadence {
+        ts: &'a str,
+        ratio: f32,
+        ticks: u32,
     },
     State {
         ts: &'a str,
@@ -145,6 +164,9 @@ struct TrackerState {
     last_app: String,
     last_title: String,
     last_namechange_tick: u32,
+    last_input_dwtime: u32,
+    cadence_total_ticks: u32,
+    cadence_active_ticks: u32,
     is_idle: bool,
     is_locked: bool,
     is_paused: bool,
@@ -159,10 +181,29 @@ impl TrackerState {
             last_app: String::new(),
             last_title: String::new(),
             last_namechange_tick: 0,
+            last_input_dwtime: get_last_input_time(),
+            cadence_total_ticks: 0,
+            cadence_active_ticks: 0,
             is_idle: false,
             is_locked: false,
             is_paused: false,
             taskbar_created_msg,
+        }
+    }
+
+    fn flush_cadence(&mut self) {
+        if self.cadence_total_ticks == 0 {
+            return;
+        }
+        let ratio = (self.cadence_active_ticks as f32 / self.cadence_total_ticks as f32 * 100.0)
+            .round()
+            / 100.0;
+        let ticks = self.cadence_total_ticks;
+        self.cadence_total_ticks = 0;
+        self.cadence_active_ticks = 0;
+        let (ts, date) = now_ts_and_date();
+        if let Ok(mut guard) = self.logger.lock() {
+            guard.write_entry(LogEntry::Cadence { ts: &ts, ratio, ticks }, &date);
         }
     }
 
@@ -191,6 +232,14 @@ impl TrackerState {
         if !force && app == self.last_app && title == self.last_title {
             return;
         }
+        if app != self.last_app && !self.last_app.is_empty() {
+            self.flush_cadence();
+        }
+        let fullscreen = if is_window_fullscreen(hwnd) {
+            Some(true)
+        } else {
+            None
+        };
         let (ts, date) = now_ts_and_date();
         if let Ok(mut guard) = self.logger.lock() {
             guard.write_entry(
@@ -198,6 +247,7 @@ impl TrackerState {
                     ts: &ts,
                     app: &app,
                     title: &title,
+                    fullscreen,
                 },
                 &date,
             );
@@ -210,8 +260,13 @@ impl TrackerState {
         if self.is_locked || self.is_paused {
             return;
         }
-        let idle_ms = get_idle_ms();
+        let cur_dwtime = get_last_input_time();
+        let input_changed = cur_dwtime != self.last_input_dwtime;
+        self.last_input_dwtime = cur_dwtime;
+
+        let idle_ms = unsafe { GetTickCount().wrapping_sub(cur_dwtime) };
         if !self.is_idle && idle_ms >= IDLE_THRESHOLD_MS {
+            self.flush_cadence();
             self.is_idle = true;
             self.log_state("idle_start");
         } else if self.is_idle && idle_ms < IDLE_THRESHOLD_MS {
@@ -219,6 +274,14 @@ impl TrackerState {
             self.log_state("idle_end");
             let fg = unsafe { GetForegroundWindow() };
             self.record_foreground(fg, true);
+        } else if !self.is_idle {
+            self.cadence_total_ticks += 1;
+            if input_changed {
+                self.cadence_active_ticks += 1;
+            }
+            if self.cadence_total_ticks >= CADENCE_FLUSH_TICKS {
+                self.flush_cadence();
+            }
         }
     }
 }
@@ -388,16 +451,36 @@ fn open_path(path: &Path) {
     }
 }
 
-fn get_idle_ms() -> u32 {
+fn get_last_input_time() -> u32 {
     unsafe {
         let mut lii = LASTINPUTINFO {
             cbSize: size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
         };
         if GetLastInputInfo(&mut lii) == 0 {
-            return 0;
+            return GetTickCount();
         }
-        GetTickCount().wrapping_sub(lii.dwTime)
+        lii.dwTime
+    }
+}
+
+fn is_window_fullscreen(hwnd: HWND) -> bool {
+    unsafe {
+        let mut wr: RECT = zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
     }
 }
 

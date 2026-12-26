@@ -1,20 +1,44 @@
 const ENDPOINT = "http://127.0.0.1:47621/event";
 
-let lastSentUrl = "";
-let lastSentTitle = "";
+let lastKey = "";
+let cachedTabCount = null;
+
+async function getTabCount() {
+  if (cachedTabCount === null) {
+    try {
+      const tabs = await chrome.tabs.query({});
+      cachedTabCount = tabs.length;
+    } catch {
+      return undefined;
+    }
+  }
+  return cachedTabCount;
+}
+
+chrome.tabs.onCreated.addListener(() => {
+  if (cachedTabCount !== null) cachedTabCount += 1;
+});
+
+chrome.tabs.onRemoved.addListener(() => {
+  if (cachedTabCount !== null && cachedTabCount > 0) cachedTabCount -= 1;
+});
 
 async function sendTab(tab) {
   if (!tab || tab.incognito || !tab.url) return;
   if (!tab.url.startsWith("http://") && !tab.url.startsWith("https://")) return;
 
   const title = tab.title || "";
-  if (tab.url === lastSentUrl && title === lastSentTitle) return;
+  const audible = Boolean(tab.audible);
+  const muted = Boolean(tab.mutedInfo && tab.mutedInfo.muted);
+  const tabs = await getTabCount();
+
+  const key = `${tab.url}|${title}|${audible}|${muted}|${tabs ?? ""}`;
+  if (key === lastKey) return;
 
   const { token } = await chrome.storage.local.get("token");
   if (!token) return;
 
-  lastSentUrl = tab.url;
-  lastSentTitle = title;
+  lastKey = key;
 
   try {
     await fetch(ENDPOINT, {
@@ -23,7 +47,7 @@ async function sendTab(tab) {
         "Content-Type": "application/json",
         "X-TimeRust-Token": token,
       },
-      body: JSON.stringify({ url: tab.url, title }),
+      body: JSON.stringify({ url: tab.url, title, audible, muted, tabs }),
     });
   } catch {
     // Daemon not running — ignore silently.
@@ -46,7 +70,12 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   if (!tab.active) return;
-  if (changeInfo.url || changeInfo.status === "complete") {
+  if (
+    changeInfo.url ||
+    changeInfo.status === "complete" ||
+    typeof changeInfo.audible === "boolean" ||
+    changeInfo.mutedInfo
+  ) {
     await sendTab(tab);
   }
 });
