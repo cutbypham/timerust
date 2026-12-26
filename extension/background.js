@@ -15,6 +15,18 @@ async function getTabCount() {
   return cachedTabCount;
 }
 
+async function getWindowState(windowId) {
+  if (windowId === undefined || windowId === chrome.windows.WINDOW_ID_NONE) {
+    return undefined;
+  }
+  try {
+    const win = await chrome.windows.get(windowId);
+    return win.state || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 chrome.tabs.onCreated.addListener(() => {
   if (cachedTabCount !== null) cachedTabCount += 1;
 });
@@ -30,9 +42,14 @@ async function sendTab(tab) {
   const title = tab.title || "";
   const audible = Boolean(tab.audible);
   const muted = Boolean(tab.mutedInfo && tab.mutedInfo.muted);
-  const tabs = await getTabCount();
+  const pinned = Boolean(tab.pinned);
+  const grouped = typeof tab.groupId === "number" && tab.groupId !== -1;
+  const [tabs, win_state] = await Promise.all([
+    getTabCount(),
+    getWindowState(tab.windowId),
+  ]);
 
-  const key = `${tab.url}|${title}|${audible}|${muted}|${tabs ?? ""}`;
+  const key = `${tab.url}|${title}|${audible}|${muted}|${pinned}|${grouped}|${tabs ?? ""}|${win_state ?? ""}`;
   if (key === lastKey) return;
 
   const { token } = await chrome.storage.local.get("token");
@@ -47,7 +64,16 @@ async function sendTab(tab) {
         "Content-Type": "application/json",
         "X-TimeRust-Token": token,
       },
-      body: JSON.stringify({ url: tab.url, title, audible, muted, tabs }),
+      body: JSON.stringify({
+        url: tab.url,
+        title,
+        audible,
+        muted,
+        pinned,
+        grouped,
+        tabs,
+        win_state,
+      }),
     });
   } catch {
     // Daemon not running — ignore silently.
@@ -74,6 +100,8 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
     changeInfo.url ||
     changeInfo.status === "complete" ||
     typeof changeInfo.audible === "boolean" ||
+    typeof changeInfo.pinned === "boolean" ||
+    typeof changeInfo.groupId === "number" ||
     changeInfo.mutedInfo
   ) {
     await sendTab(tab);

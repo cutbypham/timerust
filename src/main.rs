@@ -88,7 +88,13 @@ pub enum LogEntry<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         muted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        grouped: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         tabs: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        win_state: Option<&'a str>,
     },
     Cadence {
         ts: &'a str,

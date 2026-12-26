@@ -27,7 +27,13 @@ struct ChromeEventPayload {
     #[serde(default)]
     muted: Option<bool>,
     #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    grouped: Option<bool>,
+    #[serde(default)]
     tabs: Option<u32>,
+    #[serde(default)]
+    win_state: Option<String>,
 }
 
 pub fn load_or_create_token(log_dir: &Path) -> std::io::Result<String> {
@@ -132,12 +138,19 @@ fn handle_connection(
             return;
         };
 
+        let win_state = event
+            .win_state
+            .as_deref()
+            .filter(|s| matches!(*s, "fullscreen" | "maximized"));
         let dedupe_key = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             clean_url,
             event.audible.unwrap_or(false),
             event.muted.unwrap_or(false),
-            event.tabs.unwrap_or(0)
+            event.pinned.unwrap_or(false),
+            event.grouped.unwrap_or(false),
+            event.tabs.unwrap_or(0),
+            win_state.unwrap_or("")
         );
         let mut prev = last_chrome.lock().unwrap_or_else(|e| e.into_inner());
         if prev.0 != dedupe_key || prev.1 != event.title {
@@ -155,7 +168,10 @@ fn handle_connection(
                         title: &event.title,
                         audible: event.audible.filter(|&b| b),
                         muted: event.muted.filter(|&b| b),
+                        pinned: event.pinned.filter(|&b| b),
+                        grouped: event.grouped.filter(|&b| b),
                         tabs: event.tabs,
+                        win_state,
                     },
                     &date,
                 );
