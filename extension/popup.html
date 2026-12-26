@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: system-ui, sans-serif; width: 260px; padding: 12px; margin: 0; font-size: 13px; }
+    h3 { margin: 0 0 8px; font-size: 14px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; margin: 4px 0 8px; font-family: monospace; font-size: 11px; }
+    button { padding: 6px 12px; cursor: pointer; }
+    #status { margin-top: 8px; color: #555; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h3>TimeRust Bridge</h3>
+  <label for="token">Daemon token (<code>%LOCALAPPDATA%\timerust\token.txt</code>):</label>
+  <input id="token" type="password" placeholder="Paste token..." />
+  <button id="save">Save &amp; Check</button>
+  <div id="status">Checking...</div>
+  <script src="popup.js"></script>
+</body>
+</html>

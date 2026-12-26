@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "TimeRust Bridge",
+  "version": "0.2.0",
+  "description": "Sends active Chrome tab URL & title events to the local TimeRust daemon.",
+  "permissions": ["tabs", "storage"],
+  "host_permissions": ["http://127.0.0.1:47621/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "TimeRust Bridge",
+    "default_popup": "popup.html"
+  }
+}

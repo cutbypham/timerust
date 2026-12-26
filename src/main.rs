@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod http;
+
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -8,6 +10,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -43,10 +46,16 @@ const OBJID_WINDOW: i32 = 0;
 
 #[derive(Serialize)]
 #[serde(tag = "src", rename_all = "lowercase")]
-enum LogEntry<'a> {
+pub enum LogEntry<'a> {
     Win {
         ts: &'a str,
         app: &'a str,
+        title: &'a str,
+    },
+    Chrome {
+        ts: &'a str,
+        domain: &'a str,
+        url: &'a str,
         title: &'a str,
     },
     State {
@@ -55,7 +64,7 @@ enum LogEntry<'a> {
     },
 }
 
-struct JsonlLogger {
+pub struct JsonlLogger {
     dir: PathBuf,
     current_date: String,
     writer: Option<BufWriter<File>>,
@@ -75,6 +84,10 @@ impl JsonlLogger {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn ensure_writer(&mut self, date: &str) -> std::io::Result<&mut BufWriter<File>> {
         if self.current_date != date || self.writer.is_none() {
             if let Some(mut old) = self.writer.take() {
@@ -88,7 +101,7 @@ impl JsonlLogger {
         Ok(self.writer.as_mut().expect("writer initialized"))
     }
 
-    fn write_entry(&mut self, entry: LogEntry<'_>, date: &str) {
+    pub fn write_entry(&mut self, entry: LogEntry<'_>, date: &str) {
         if let Ok(writer) = self.ensure_writer(date) {
             if let Ok(line) = serde_json::to_string(&entry) {
                 let _ = writeln!(writer, "{line}");
@@ -105,7 +118,7 @@ impl JsonlLogger {
 }
 
 struct TrackerState {
-    logger: JsonlLogger,
+    logger: Arc<Mutex<JsonlLogger>>,
     last_app: String,
     last_title: String,
     last_hwnd: HWND,
@@ -115,7 +128,7 @@ struct TrackerState {
 }
 
 impl TrackerState {
-    fn new(logger: JsonlLogger) -> Self {
+    fn new(logger: Arc<Mutex<JsonlLogger>>) -> Self {
         Self {
             logger,
             last_app: String::new(),
@@ -129,7 +142,15 @@ impl TrackerState {
 
     fn log_state(&mut self, event: &str) {
         let (ts, date) = now_ts_and_date();
-        self.logger.write_entry(LogEntry::State { ts: &ts, event }, &date);
+        if let Ok(mut guard) = self.logger.lock() {
+            guard.write_entry(LogEntry::State { ts: &ts, event }, &date);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Ok(mut guard) = self.logger.lock() {
+            guard.flush();
+        }
     }
 
     fn record_foreground(&mut self, hwnd: HWND, force: bool) {
@@ -145,14 +166,16 @@ impl TrackerState {
             return;
         }
         let (ts, date) = now_ts_and_date();
-        self.logger.write_entry(
-            LogEntry::Win {
-                ts: &ts,
-                app: &app,
-                title: &title,
-            },
-            &date,
-        );
+        if let Ok(mut guard) = self.logger.lock() {
+            guard.write_entry(
+                LogEntry::Win {
+                    ts: &ts,
+                    app: &app,
+                    title: &title,
+                },
+                &date,
+            );
+        }
         self.last_app = app;
         self.last_title = title;
         self.last_hwnd = hwnd;
@@ -179,7 +202,7 @@ thread_local! {
     static STATE: RefCell<Option<TrackerState>> = const { RefCell::new(None) };
 }
 
-fn now_ts_and_date() -> (String, String) {
+pub fn now_ts_and_date() -> (String, String) {
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let ts = now
         .replace_nanosecond((now.nanosecond() / 1_000_000) * 1_000_000)
@@ -275,7 +298,7 @@ unsafe extern "system" fn enum_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> i32
         }
         if pid != 0 && pid != ctx.parent_pid {
             ctx.found_pid = pid;
-            return 0; // stop enumerating
+            return 0;
         }
     }
     1
@@ -360,7 +383,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(state) = opt.as_mut() {
                         state.check_idle();
-                        state.logger.flush();
+                        state.flush();
                     }
                 }
             });
@@ -396,7 +419,7 @@ unsafe extern "system" fn wnd_proc(
                         match wparam as u32 {
                             PBT_APMSUSPEND => {
                                 state.log_state("suspend");
-                                state.logger.flush();
+                                state.flush();
                             }
                             PBT_APMRESUMEAUTOMATIC => {
                                 state.is_idle = false;
@@ -429,7 +452,6 @@ fn main() {
     }
 
     unsafe {
-        // Single-instance guard (per-user namespace, no admin required).
         let mutex_name = to_wide_null("Local\\TimeRustDaemon");
         let mutex = CreateMutexW(null_mut(), 0, mutex_name.as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
@@ -439,7 +461,7 @@ fn main() {
             return;
         }
 
-        let logger = match JsonlLogger::new() {
+        let raw_logger = match JsonlLogger::new() {
             Ok(l) => l,
             Err(_) => {
                 CloseHandle(mutex);
@@ -447,7 +469,13 @@ fn main() {
             }
         };
 
-        let mut tracker = TrackerState::new(logger);
+        let token = http::load_or_create_token(raw_logger.dir()).ok();
+        let shared_logger = Arc::new(Mutex::new(raw_logger));
+        if let Some(tok) = token {
+            http::spawn_bridge(Arc::clone(&shared_logger), tok);
+        }
+
+        let mut tracker = TrackerState::new(Arc::clone(&shared_logger));
         tracker.log_state("start");
         let fg = GetForegroundWindow();
         tracker.record_foreground(fg, true);
@@ -521,7 +549,7 @@ fn main() {
         STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
                 state.log_state("stop");
-                state.logger.flush();
+                state.flush();
             }
         });
 
