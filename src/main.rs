@@ -250,7 +250,13 @@ fn add_tray_icon(hwnd: HWND) {
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        let hinst = GetModuleHandleW(null_mut());
+        let app_icon = LoadIconW(hinst, 1usize as *const u16);
+        nid.hIcon = if !app_icon.is_null() {
+            app_icon
+        } else {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        };
         let tip = format!("TimeRust v{}", env!("CARGO_PKG_VERSION"));
         let wide: Vec<u16> = tip.encode_utf16().collect();
         let copy_len = wide.len().min(nid.szTip.len() - 1);
