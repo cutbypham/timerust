@@ -26,6 +26,23 @@ const REDACT_KEYWORDS: &[&str] = &[
     "paypal",
 ];
 
+const KNOWN_PROJECTS: &[&str] = &[
+    "timerust",
+    "cbp-workspace",
+    "shotrust",
+    "yblock",
+    "soundright",
+    "intabox",
+    "viekey",
+    "rustdir",
+    "rustseek",
+    "rustspace",
+    "sfxlib",
+    "gon-launcher",
+    "cutbypham",
+    "dotfiles",
+];
+
 const MIN_SPAN_SECS: i64 = 2;
 const MAX_SINGLE_SPAN_SECS: i64 = 4 * 3600;
 const BLOCK_GAP_SECS: i64 = 10 * 60;
@@ -38,7 +55,6 @@ enum RawEvent {
         ts: String,
         app: String,
         #[serde(default)]
-        #[allow(dead_code)]
         title: String,
         #[serde(default)]
         fullscreen: Option<bool>,
@@ -47,10 +63,8 @@ enum RawEvent {
         ts: String,
         domain: String,
         #[serde(default)]
-        #[allow(dead_code)]
         url: String,
         #[serde(default)]
-        #[allow(dead_code)]
         title: String,
         #[serde(default)]
         audible: Option<bool>,
@@ -78,8 +92,18 @@ struct ParsedEvent {
 }
 
 enum EventKind {
-    Win { app: String, fullscreen: bool },
-    Chrome { domain: String, audible: bool, tabs: Option<u32> },
+    Win {
+        app: String,
+        title: String,
+        fullscreen: bool,
+    },
+    Chrome {
+        domain: String,
+        url: String,
+        title: String,
+        audible: bool,
+        tabs: Option<u32>,
+    },
     Pause,
     Resume,
 }
@@ -118,11 +142,134 @@ fn is_redacted(text: &str) -> bool {
     REDACT_KEYWORDS.iter().any(|k| lower.contains(k))
 }
 
+/// Optional user rules file: `%LOCALAPPDATA%\timerust\projects.txt`
+/// Format: `keyword = Project Name` (one per line, `#` for comments).
+fn load_custom_project_rules(log_dir: &Path) -> Vec<(String, String)> {
+    let path = log_dir.join("projects.txt");
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((kw, label)) = trimmed.split_once('=') {
+            let kw = kw.trim().to_ascii_lowercase();
+            let label = label.trim().to_owned();
+            if !kw.is_empty() && !label.is_empty() {
+                rules.push((kw, label));
+            }
+        }
+    }
+    rules
+}
+
+fn extract_github_repo(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let after = lower.split("github.com/").nth(1)?;
+    let mut parts = after.split(['/', '?', '#']).filter(|p| !p.is_empty());
+    let _owner = parts.next()?;
+    let repo = parts.next()?;
+    let reserved = [
+        "settings",
+        "notifications",
+        "explore",
+        "marketplace",
+        "issues",
+        "pulls",
+        "stars",
+        "topics",
+        "trending",
+    ];
+    if reserved.contains(&repo) {
+        return None;
+    }
+    Some(repo.to_owned())
+}
+
+fn detect_project(
+    app: &str,
+    win_title: &str,
+    chrome_url: Option<&str>,
+    chrome_title: Option<&str>,
+    custom_rules: &[(String, String)],
+) -> Option<String> {
+    let app_lower = app.to_ascii_lowercase();
+    let win_lower = win_title.to_ascii_lowercase();
+
+    // 1. User-defined rules take highest priority
+    for (kw, label) in custom_rules {
+        if win_lower.contains(kw)
+            || chrome_url.is_some_and(|u| u.to_ascii_lowercase().contains(kw))
+            || chrome_title.is_some_and(|t| t.to_ascii_lowercase().contains(kw))
+        {
+            return Some(label.clone());
+        }
+    }
+
+    // 2. Chrome GitHub repo URL
+    if app_lower == "chrome.exe" {
+        if let Some(url) = chrome_url {
+            if let Some(repo) = extract_github_repo(url) {
+                return Some(repo);
+            }
+        }
+        if let Some(t) = chrome_title {
+            let tl = t.to_ascii_lowercase();
+            for proj in KNOWN_PROJECTS {
+                if tl.contains(proj) {
+                    return Some((*proj).to_owned());
+                }
+            }
+        }
+    }
+
+    // 3. DaVinci Resolve project name from window title
+    if app_lower.contains("resolve") {
+        if let Some((_, proj)) = win_title.split_once(" - ") {
+            let p = proj.trim();
+            if !p.is_empty() && !is_redacted(p) {
+                return Some(format!("Resolve: {p}"));
+            }
+        }
+        return Some("DaVinci Resolve".to_owned());
+    }
+
+    // 4. Known workspace/repo names in active window title
+    for proj in KNOWN_PROJECTS {
+        if win_lower.contains(proj) {
+            return Some((*proj).to_owned());
+        }
+    }
+
+    // 5. Fallback for editors (`file - project` or `project - Antigravity`)
+    if matches!(app_lower.as_str(), "code.exe" | "cursor.exe" | "antigravity.exe") {
+        if let Some(tail) = win_title.rsplit(" - ").next() {
+            let clean = tail.trim();
+            let cl = clean.to_ascii_lowercase();
+            if !clean.is_empty()
+                && !clean.ends_with("...")
+                && !matches!(
+                    cl.as_str(),
+                    "visual studio code" | "cursor" | "antigravity"
+                )
+            {
+                return Some(clean.to_owned());
+            }
+        }
+    }
+
+    None
+}
+
 fn build_summary_for_dates(
     log_dir: &Path,
     dates: &[String],
     label: &str,
 ) -> std::io::Result<String> {
+    let custom_rules = load_custom_project_rules(log_dir);
     let mut events: Vec<ParsedEvent> = Vec::new();
     let mut cadence_weighted_sum: f64 = 0.0;
     let mut cadence_ticks_total: u64 = 0;
@@ -141,17 +288,33 @@ fn build_summary_for_dates(
                 continue;
             };
             let (ts_str, kind) = match raw {
-                RawEvent::Win { app, ts, fullscreen, .. } => (
+                RawEvent::Win {
+                    app,
+                    title,
+                    ts,
+                    fullscreen,
+                } => (
                     ts,
                     EventKind::Win {
                         app,
+                        title,
                         fullscreen: fullscreen.unwrap_or(false),
                     },
                 ),
-                RawEvent::Chrome { domain, ts, audible, tabs, .. } => (
+                RawEvent::Chrome {
+                    domain,
+                    url,
+                    title,
+                    ts,
+                    audible,
+                    tabs,
+                    ..
+                } => (
                     ts,
                     EventKind::Chrome {
                         domain,
+                        url,
+                        title,
                         audible: audible.unwrap_or(false),
                         tabs,
                     },
@@ -177,6 +340,7 @@ fn build_summary_for_dates(
     events.sort_by_key(|e| e.ts);
 
     let mut app_secs: HashMap<String, i64> = HashMap::new();
+    let mut project_secs: HashMap<String, i64> = HashMap::new();
     let mut domain_secs: HashMap<String, i64> = HashMap::new();
     let mut active_blocks: Vec<(OffsetDateTime, OffsetDateTime)> = Vec::new();
     let mut total_active: i64 = 0;
@@ -195,8 +359,11 @@ fn build_summary_for_dates(
     let mut last_active: Option<OffsetDateTime> = None;
 
     let mut current_app: Option<String> = None;
+    let mut current_title = String::new();
     let mut current_fullscreen = false;
     let mut current_domain: Option<String> = None;
+    let mut current_url: Option<String> = None;
+    let mut current_chrome_title: Option<String> = None;
     let mut current_audible = false;
     let mut paused = false;
     let mut prev_ts: Option<OffsetDateTime> = None;
@@ -232,6 +399,16 @@ fn build_summary_for_dates(
                         }
                         last_active = Some(ev.ts);
 
+                        if let Some(proj) = detect_project(
+                            app,
+                            &current_title,
+                            current_url.as_deref(),
+                            current_chrome_title.as_deref(),
+                            &custom_rules,
+                        ) {
+                            *project_secs.entry(proj).or_insert(0) += delta;
+                        }
+
                         if streak_app.as_deref() == Some(app.as_str()) {
                             streak_secs += delta;
                         } else {
@@ -265,13 +442,26 @@ fn build_summary_for_dates(
         }
 
         match ev.kind {
-            EventKind::Win { app, fullscreen } => {
+            EventKind::Win {
+                app,
+                title,
+                fullscreen,
+            } => {
                 paused = false;
                 current_app = Some(app);
+                current_title = title;
                 current_fullscreen = fullscreen;
             }
-            EventKind::Chrome { domain, audible, tabs } => {
+            EventKind::Chrome {
+                domain,
+                url,
+                title,
+                audible,
+                tabs,
+            } => {
                 current_domain = Some(domain);
+                current_url = Some(url);
+                current_chrome_title = Some(title);
                 current_audible = audible;
                 if let Some(t) = tabs {
                     if t > max_tabs {
@@ -292,6 +482,9 @@ fn build_summary_for_dates(
 
     let mut apps: Vec<(String, i64)> = app_secs.into_iter().collect();
     apps.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut projects: Vec<(String, i64)> = project_secs.into_iter().collect();
+    projects.sort_by(|a, b| b.1.cmp(&a.1));
 
     let mut domains: Vec<(String, i64)> = domain_secs.into_iter().collect();
     domains.sort_by(|a, b| b.1.cmp(&a.1));
@@ -363,6 +556,14 @@ fn build_summary_for_dates(
             })
             .collect();
         out.push_str(&format!("- **Active blocks:** {}\n", blocks.join(", ")));
+    }
+
+    if !projects.is_empty() {
+        out.push_str("\n## Projects\n");
+        for (proj, secs) in projects.iter().take(10) {
+            let pct = if total_active > 0 { (*secs as f64 / total_active as f64) * 100.0 } else { 0.0 };
+            out.push_str(&format!("- `{proj}` — {} ({pct:.0}%)\n", fmt_dur(*secs)));
+        }
     }
 
     out.push_str("\n## Top Apps\n");
